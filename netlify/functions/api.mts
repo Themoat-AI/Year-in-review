@@ -1,4 +1,4 @@
-import type { Config, Context } from "@netlify/functions";
+import type { Config, Context } from "@netlify/functions"
 import {
   checkinsForDay,
   climate,
