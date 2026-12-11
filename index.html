@@ -1,1 +1,22 @@
-
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Barometer — your team's morning weather report</title>
+  <meta name="description" content="Async standup check-ins in, a 60-second team weather report out: who's blocked on whom, who's under pressure, and what to do first." />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⛅</text></svg>" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body data-condition="partly">
+  <div class="sky" aria-hidden="true"></div>
+  <header class="topbar">
+    <a class="brand" href="/"><span class="brand-icon">⛅</span> Barometer</a>
+    <nav id="topnav"></nav>
+  </header>
+  <main id="app" aria-live="polite"></main>
+  <footer class="foot">Built on Netlify Database + Netlify AI Gateway</footer>
+  <div id="toast" role="status"></div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
