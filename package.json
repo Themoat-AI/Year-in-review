@@ -1,0 +1,15 @@
+{
+  "name": "barometer",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "netlify dev"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.20.0",
+    "@netlify/database": "^2.0.4"
+  },
+  "devDependencies": {
+    "@netlify/functions": "^7.0.0"
+  }
+}

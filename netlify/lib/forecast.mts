@@ -181,4 +181,3 @@ export function offlineForecast(today: Checkin[], roster: string[]): string {
     .filter(Boolean)
     .join("\n\n");
 }
-

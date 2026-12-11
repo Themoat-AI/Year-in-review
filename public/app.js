@@ -1,4 +1,5 @@
 // Barometer front end: plain JS, no build step.
+import { renderStock } from "./stock.js";
 const $ = (sel, el = document) => el.querySelector(sel);
 const app = $("#app");
 
@@ -70,9 +71,36 @@ function setSky(condition) {
 
 /* ---------------- Router ---------------- */
 
+/** Header shared by a team's pages: name, date and the Standup / Stock tabs. */
+function wsHeader(ws, active, note = "") {
+  return `
+    <div class="ws-head">
+      <div>
+        <p class="eyebrow">${esc(prettyDay(localDay()))}</p>
+        <h1 class="ws-title">${esc(ws.name)}</h1>
+      </div>
+      ${note}
+    </div>
+    <nav class="tabs" aria-label="Team pages">
+      <a href="/w/${ws.id}" data-link class="tab ${active === "standup" ? "on" : ""}" ${active === "standup" ? 'aria-current="page"' : ""}>Standup</a>
+      <a href="/w/${ws.id}/stock" data-link class="tab ${active === "stock" ? "on" : ""}" ${active === "stock" ? 'aria-current="page"' : ""}>Stock</a>
+    </nav>`;
+}
+
+function setupShare(ws) {
+  $("#topnav").innerHTML = `<button class="btn ghost" id="share">Share team link</button>`;
+  $("#share").onclick = async () => {
+    const link = `${location.origin}/w/${ws.id}`;
+    try { await navigator.clipboard.writeText(link); toast("Link copied. Send it to your team."); }
+    catch { toast(link); }
+  };
+}
+
 function route() {
   stopPolling();
-  const m = location.pathname.match(/^\/w\/([a-z0-9-]+)/);
+  $("#toast").className = ""; // don't carry a message onto the next page
+  const m = location.pathname.match(/^\/w\/([a-z0-9-]+)(\/stock)?\/?$/);
+  if (m && m[2]) return renderStock(m[1], { api, esc, toast, go, setSky, wsHeader, setupShare, stopPolling });
   if (m) return renderWorkspace(m[1]);
   return renderLanding();
 }
@@ -97,7 +125,7 @@ async function startDemo(btn) {
     go(`/w/${id}`);
   } catch (err) {
     btn.disabled = false;
-    btn.textContent = "▶ Try the demo team";
+    btn.textContent = "Try the demo team";
     toast(err.message, "error");
   }
 }
@@ -108,12 +136,12 @@ function renderLanding() {
   app.innerHTML = `
     <section class="hero">
       <p class="eyebrow">A morning standup tool</p>
-      <h1>Your team's<br/><span class="grad">morning weather report.</span></h1>
+      <h1>Your team's<br/>morning weather report.</h1>
       <p class="lede">Everyone drops a 20-second check-in. Barometer reads them alongside your team's history and writes a
         60-second forecast: <strong>who's blocked on whom</strong>, <strong>who's been under pressure for days</strong>,
         and <strong>what to unblock first</strong>.</p>
       <div class="cta">
-        <button class="btn primary big" id="demo-btn">▶ Try the demo team <small>1 click, no sign-up</small></button>
+        <button class="btn primary big" id="demo-btn">Try the demo team <small>1 click, no sign-up</small></button>
         <form id="create" class="create">
           <input name="name" maxlength="60" placeholder="or name your own team…" aria-label="Team name" required />
           <button class="btn">Create</button>
@@ -126,6 +154,7 @@ function renderLanding() {
       <div class="step"><span>1</span><h3>Check in async</h3><p>Pick your weather (energy 1–5), say what you did, what's next, and what's in the way.</p></div>
       <div class="step"><span>2</span><h3>Forecast streams in</h3><p>AI connects the dots no one check-in shows: dependency chains, slipping blockers, quiet strain.</p></div>
       <div class="step"><span>3</span><h3>Climate builds up</h3><p>Every day is saved. Trends feed tomorrow's forecast and the 14-day climate strip.</p></div>
+      <div class="step"><span>4</span><h3>Stock stays in check</h3><p>A shared inventory for the team: receive, issue, low-stock alerts and a full movement log.</p></div>
     </section>
 
     <section class="recent" id="recent" hidden>
@@ -179,20 +208,10 @@ async function renderWorkspace(id) {
   }
   const ws = state.workspace;
   document.title = `${ws.name} — Barometer`;
-  $("#topnav").innerHTML = `<button class="btn ghost" id="share">🔗 Share team link</button>`;
-  $("#share").onclick = async () => {
-    try { await navigator.clipboard.writeText(location.href); toast("Link copied — send it to your team."); }
-    catch { toast(location.href); }
-  };
+  setupShare(ws);
 
   app.innerHTML = `
-    <div class="ws-head">
-      <div>
-        <p class="eyebrow">${esc(prettyDay(state.day))}</p>
-        <h1 class="ws-title">${esc(ws.name)}</h1>
-      </div>
-      ${ws.is_demo ? `<div class="demo-note">👋 <b>Your private demo team.</b> Five teammates checked in this morning and the forecast is writing itself. Add yourself as a teammate, then hit <b>Regenerate</b> to see it adapt.</div>` : ""}
-    </div>
+    ${wsHeader(ws, "standup", ws.is_demo ? `<div class="demo-note glass"><b>Your private demo team.</b> Five teammates checked in this morning and the forecast is writing itself. Add yourself, then hit <b>Regenerate</b>. The <b>Stock</b> tab has a live inventory too.</div>` : "")}
 
     <div class="grid">
       <section class="panel forecast-panel" id="forecast-panel"></section>
@@ -329,7 +348,7 @@ function gauge(pressure, condition) {
   return `
     <div class="gauge" role="img" aria-label="Team pressure ${p} of 100">
       <svg viewBox="0 0 120 64">
-        <defs><linearGradient id="g" x1="0" x2="1"><stop offset="0" stop-color="#ffd166"/><stop offset=".5" stop-color="#8ecae6"/><stop offset="1" stop-color="#7b2cbf"/></linearGradient></defs>
+        <defs><linearGradient id="g" x1="0" x2="1"><stop offset="0" stop-color="#d8c49a"/><stop offset=".5" stop-color="#9aa5ad"/><stop offset="1" stop-color="#2f3337"/></linearGradient></defs>
         <path d="M14 70 A48 48 0 1 1 106 70" fill="none" stroke="url(#g)" stroke-width="9" stroke-linecap="round" opacity=".9"/>
         <g style="transform: rotate(${angle}deg); transform-origin: 60px 52px; transition: transform 1s cubic-bezier(.2,1.4,.4,1)">
           <line x1="60" y1="52" x2="60" y2="20" stroke="currentColor" stroke-width="3" stroke-linecap="round"/>
@@ -452,3 +471,22 @@ async function generate() {
 
 route();
 
+/* ---------------- Interactive glass ---------------- */
+
+// Light follows the pointer across glass surfaces.
+document.addEventListener("pointermove", (e) => {
+  const el = e.target.closest?.(".panel, .glass, .step, .mini, .tile");
+  if (!el) return;
+  const r = el.getBoundingClientRect();
+  el.style.setProperty("--mx", `${e.clientX - r.left}px`);
+  el.style.setProperty("--my", `${e.clientY - r.top}px`);
+  if (el.classList.contains("step") && matchMedia("(hover: hover)").matches) {
+    const x = (e.clientX - r.left) / r.width - 0.5;
+    const y = (e.clientY - r.top) / r.height - 0.5;
+    el.style.transform = `perspective(700px) rotateX(${(-y * 6).toFixed(2)}deg) rotateY(${(x * 6).toFixed(2)}deg) translateY(-2px)`;
+  }
+}, { passive: true });
+document.addEventListener("pointerout", (e) => {
+  const el = e.target.closest?.(".step");
+  if (el && !el.contains(e.relatedTarget)) el.style.transform = "";
+});

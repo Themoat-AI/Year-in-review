@@ -12,6 +12,7 @@ import {
   upsertCheckin,
 } from "../lib/db.mts";
 import { seedDemo } from "../lib/demo.mts";
+import { adjustItem, createItem, deleteItem, ensureStockSchema, listStock, seedStock, updateItem } from "../lib/stock.mts";
 import { buildPrompt, heuristicMeta, offlineForecast, parseMeta, streamForecast } from "../lib/forecast.mts";
 
 const json = (data: unknown, status = 200) =>
@@ -40,11 +41,38 @@ function slugify(name: string) {
 
 const clean = (v: unknown, max: number) => String(v ?? "").trim().slice(0, max);
 
+// Postgres unique_violation; the query library wraps the driver error in `cause`.
+const isUniqueViolation = (err: unknown): boolean => {
+  for (let e = err as { code?: string; cause?: unknown } | undefined; e && typeof e === "object"; e = e.cause as typeof e) {
+    if (e.code === "23505") return true;
+  }
+  return false;
+};
+
+/** Validates the editable fields of a stock item; returns an error message on bad input. */
+function readItem(body: Record<string, unknown>) {
+  const name = clean(body.name, 80);
+  const sku = clean(body.sku, 40).toUpperCase();
+  const reorder_point = Math.round(Number(body.reorder_point ?? 0));
+  if (!name) return "Give the item a name.";
+  if (!sku) return "Give the item a SKU.";
+  if (!(reorder_point >= 0 && reorder_point <= 1_000_000)) return "Reorder point must be 0 or more.";
+  return {
+    name,
+    sku,
+    reorder_point,
+    category: clean(body.category, 40),
+    location: clean(body.location, 40),
+    unit: clean(body.unit, 12) || "pcs",
+  };
+}
+
 export default async (req: Request, context: Context) => {
   const url = new URL(req.url);
   const parts = url.pathname.replace(/^\/api\/?/, "").split("/").filter(Boolean);
   try {
     await ensureSchema();
+    await ensureStockSchema();
 
     // GET /api/pulse — live stats across every team on Barometer
     if (parts[0] === "pulse" && req.method === "GET") {
@@ -55,6 +83,7 @@ export default async (req: Request, context: Context) => {
     if (parts[0] === "demo" && req.method === "POST") {
       const id = newId("demo");
       await seedDemo(id, dayParam(url));
+      await seedStock(id);
       return json({ id });
     }
 
@@ -103,6 +132,58 @@ export default async (req: Request, context: Context) => {
           blockers: clean(body.blockers, 600),
         });
         return json({ checkin }, 201);
+      }
+
+      // Stock management
+      if (parts[2] === "stock") {
+        const itemId = parts[3] ? Number(parts[3]) : null;
+        if (parts[3] && !Number.isInteger(itemId)) return fail("Unknown item.", 404);
+
+        // GET /api/workspaces/:id/stock
+        if (!itemId && req.method === "GET") return json(await listStock(ws.id));
+
+        // POST /api/workspaces/:id/stock — add an item
+        if (!itemId && req.method === "POST") {
+          const body = await req.json().catch(() => ({}));
+          const item = readItem(body);
+          if (typeof item === "string") return fail(item);
+          const quantity = Math.round(Number(body.quantity ?? 0));
+          if (!(quantity >= 0 && quantity <= 1_000_000)) return fail("Quantity must be 0 or more.");
+          try {
+            return json({ item: await createItem(ws.id, { ...item, quantity }, clean(body.author, 40)) }, 201);
+          } catch (err) {
+            if (isUniqueViolation(err)) return fail(`SKU "${item.sku}" is already in use.`, 409);
+            throw err;
+          }
+        }
+
+        // PATCH /api/workspaces/:id/stock/:itemId — edit details
+        if (itemId && req.method === "PATCH") {
+          const body = await req.json().catch(() => ({}));
+          const item = readItem(body);
+          if (typeof item === "string") return fail(item);
+          try {
+            const updated = await updateItem(ws.id, itemId, item);
+            return updated ? json({ item: updated }) : fail("Unknown item.", 404);
+          } catch (err) {
+            if (isUniqueViolation(err)) return fail(`SKU "${item.sku}" is already in use.`, 409);
+            throw err;
+          }
+        }
+
+        // POST /api/workspaces/:id/stock/:itemId/adjust — receive (+) or issue (−)
+        if (itemId && parts[4] === "adjust" && req.method === "POST") {
+          const body = await req.json().catch(() => ({}));
+          const delta = Math.round(Number(body.delta));
+          if (!Number.isFinite(delta) || delta === 0 || Math.abs(delta) > 1_000_000) return fail("Enter a quantity to add or remove.");
+          const updated = await adjustItem(ws.id, itemId, delta, clean(body.reason, 200), clean(body.author, 40));
+          return updated ? json({ item: updated }) : fail("Not enough stock for that change.", 409);
+        }
+
+        // DELETE /api/workspaces/:id/stock/:itemId
+        if (itemId && req.method === "DELETE") {
+          return (await deleteItem(ws.id, itemId)) ? json({ ok: true }) : fail("Unknown item.", 404);
+        }
       }
 
       // POST /api/workspaces/:id/forecast — streamed NDJSON: {type:"delta"|"done"|"error"}
