@@ -12,8 +12,22 @@ import {
   upsertCheckin,
 } from "../lib/db.mts";
 import { seedDemo } from "../lib/demo.mts";
-import { adjustItem, createItem, deleteItem, ensureStockSchema, listStock, seedStock, updateItem } from "../lib/stock.mts";
-import { buildPrompt, heuristicMeta, offlineForecast, parseMeta, streamForecast } from "../lib/forecast.mts";
+import { buildPrompt, heuristicMeta, offlineForecast, parseMeta, streamClaude, streamForecast } from "../lib/forecast.mts";
+import { ensureMarketSchema, getHistory, getQuote, isKnownSymbol, normalizeSymbol, RANGES, searchSymbols, type Range } from "../lib/market.mts";
+import {
+  addToWatchlist,
+  ensurePortfolio,
+  ensureTradingSchema,
+  equityCurve,
+  placeOrder,
+  portfolioView,
+  removeFromWatchlist,
+  resetPortfolio,
+  saveBriefing,
+  seedDemoDesk,
+  TradeError,
+} from "../lib/trading.mts";
+import { BRIEFING_SYSTEM, briefingPrompt, offlineBriefing, offlinePrecheck, PRECHECK_SYSTEM, precheckPrompt } from "../lib/desk-ai.mts";
 
 const json = (data: unknown, status = 200) =>
   new Response(JSON.stringify(data), {
@@ -41,30 +55,61 @@ function slugify(name: string) {
 
 const clean = (v: unknown, max: number) => String(v ?? "").trim().slice(0, max);
 
-// Postgres unique_violation; the query library wraps the driver error in `cause`.
-const isUniqueViolation = (err: unknown): boolean => {
-  for (let e = err as { code?: string; cause?: unknown } | undefined; e && typeof e === "object"; e = e.cause as typeof e) {
-    if (e.code === "23505") return true;
-  }
+// One AI call per team per kind every few seconds: protects the gateway from double-clicks and loops.
+const lastAI = new Map<string, number>();
+function throttled(key: string, ms = 6000) {
+  const now = Date.now();
+  if (now - (lastAI.get(key) ?? 0) < ms) return true;
+  lastAI.set(key, now);
   return false;
-};
+}
 
-/** Validates the editable fields of a stock item; returns an error message on bad input. */
-function readItem(body: Record<string, unknown>) {
-  const name = clean(body.name, 80);
-  const sku = clean(body.sku, 40).toUpperCase();
-  const reorder_point = Math.round(Number(body.reorder_point ?? 0));
-  if (!name) return "Give the item a name.";
-  if (!sku) return "Give the item a SKU.";
-  if (!(reorder_point >= 0 && reorder_point <= 1_000_000)) return "Reorder point must be 0 or more.";
-  return {
-    name,
-    sku,
-    reorder_point,
-    category: clean(body.category, 40),
-    location: clean(body.location, 40),
-    unit: clean(body.unit, 12) || "pcs",
-  };
+const encoder = new TextEncoder();
+const ndjsonHeaders = { "content-type": "application/x-ndjson; charset=utf-8", "cache-control": "no-store", "x-accel-buffering": "no" };
+
+/**
+ * Streams AI text as NDJSON ({type:"delta"|"notice"|"done"|"error"}). If the gateway fails before
+ * anything useful arrived, streams the offline text instead, then calls onDone with the final text.
+ */
+function aiStream(
+  gen: () => AsyncGenerator<string>,
+  offline: () => string,
+  onDone: (text: string, source: string) => Promise<unknown>,
+) {
+  return new Response(
+    new ReadableStream({
+      async start(controller) {
+        const send = (obj: unknown) => controller.enqueue(encoder.encode(JSON.stringify(obj) + "\n"));
+        let full = "";
+        let source = "ai";
+        try {
+          for await (const text of gen()) {
+            full += text;
+            send({ type: "delta", text });
+          }
+        } catch (err) {
+          console.error("AI Gateway call failed:", err);
+          if (full.trim().length < 40) {
+            source = "offline";
+            full = offline();
+            send({ type: "notice", text: "The AI analyst is busy, so this is the built-in backup. Try again in a minute." });
+            for (const chunk of full.match(/[\s\S]{1,24}/g) ?? []) {
+              send({ type: "delta", text: chunk });
+              await new Promise((r) => setTimeout(r, 10));
+            }
+          } else source = "ai-partial";
+        }
+        try {
+          send({ type: "done", result: await onDone(full, source) });
+        } catch (err) {
+          console.error(err);
+          send({ type: "error", error: "The result was written but couldn't be saved." });
+        }
+        controller.close();
+      },
+    }),
+    { headers: ndjsonHeaders },
+  );
 }
 
 export default async (req: Request, context: Context) => {
@@ -72,7 +117,7 @@ export default async (req: Request, context: Context) => {
   const parts = url.pathname.replace(/^\/api\/?/, "").split("/").filter(Boolean);
   try {
     await ensureSchema();
-    await ensureStockSchema();
+    await Promise.all([ensureMarketSchema(), ensureTradingSchema()]);
 
     // GET /api/pulse — live stats across every team on Barometer
     if (parts[0] === "pulse" && req.method === "GET") {
@@ -83,8 +128,22 @@ export default async (req: Request, context: Context) => {
     if (parts[0] === "demo" && req.method === "POST") {
       const id = newId("demo");
       await seedDemo(id, dayParam(url));
-      await seedStock(id);
       return json({ id });
+    }
+
+    // GET /api/market/search?q= — symbol lookup
+    if (parts[0] === "market" && parts[1] === "search" && req.method === "GET") {
+      return json({ results: await searchSymbols(url.searchParams.get("q") ?? "") });
+    }
+
+    // GET /api/market/quote/:symbol?range=1mo — quote + chart
+    if (parts[0] === "market" && parts[1] === "quote" && parts[2] && req.method === "GET") {
+      const symbol = normalizeSymbol(decodeURIComponent(parts[2]));
+      if (!symbol) return fail("That doesn't look like a ticker symbol.");
+      const range = (RANGES as readonly string[]).includes(url.searchParams.get("range") ?? "") ? (url.searchParams.get("range") as Range) : "1mo";
+      const [quote, history] = await Promise.all([getQuote(symbol), getHistory(symbol, range)]);
+      if (!(await isKnownSymbol(symbol, quote))) return fail(`Couldn't find ${symbol}. Check the ticker.`, 404);
+      return json({ quote, history });
     }
 
     // POST /api/workspaces — create a team
@@ -104,12 +163,17 @@ export default async (req: Request, context: Context) => {
 
       // GET /api/workspaces/:id — everything the board needs
       if (parts.length === 2 && req.method === "GET") {
-        const [checkins, forecast, days] = await Promise.all([
+        const [checkins, forecast, days, history] = await Promise.all([
           checkinsForDay(ws.id, day),
           getForecast(ws.id, day),
           climate(ws.id, day),
+          energyHistory(ws.id, day, 10),
         ]);
-        return json({ workspace: ws, day, checkins, forecast, climate: days });
+        // Each person's energy over their last few check-ins, for the trend sparklines.
+        const trends: Record<string, number[]> = {};
+        for (const h of history) (trends[h.author] ??= []).push(h.energy);
+        for (const k of Object.keys(trends)) trends[k] = trends[k].slice(-6);
+        return json({ workspace: ws, day, checkins, forecast, climate: days, trends });
       }
 
       // GET /api/workspaces/:id/forecast?day=… — a past day's report
@@ -134,55 +198,113 @@ export default async (req: Request, context: Context) => {
         return json({ checkin }, 201);
       }
 
-      // Stock management
-      if (parts[2] === "stock") {
-        const itemId = parts[3] ? Number(parts[3]) : null;
-        if (parts[3] && !Number.isInteger(itemId)) return fail("Unknown item.", 404);
+      // ---------- Trading desk ----------
+      if (parts[2] === "trading") {
+        // First visit opens the account; demo teams get a desk built from real historical prices.
+        if (await ensurePortfolio(ws.id)) {
+          if (ws.is_demo) await seedDemoDesk(ws.id);
+        }
 
-        // GET /api/workspaces/:id/stock
-        if (!itemId && req.method === "GET") return json(await listStock(ws.id));
+        // GET /api/workspaces/:id/trading — portfolio, positions, blotter, watchlist, latest briefing
+        if (!parts[3] && req.method === "GET") return json(await portfolioView(ws.id));
 
-        // POST /api/workspaces/:id/stock — add an item
-        if (!itemId && req.method === "POST") {
+        // GET /api/workspaces/:id/trading/equity?range=3mo — equity curve vs S&P 500
+        if (parts[3] === "equity" && req.method === "GET") {
+          const r = url.searchParams.get("range");
+          const range: Range = r === "1mo" || r === "6mo" || r === "1y" ? r : "3mo";
+          return json(await equityCurve(ws.id, range));
+        }
+
+        // POST /api/workspaces/:id/trading/orders — market order at the server's latest price
+        if (parts[3] === "orders" && req.method === "POST") {
           const body = await req.json().catch(() => ({}));
-          const item = readItem(body);
-          if (typeof item === "string") return fail(item);
-          const quantity = Math.round(Number(body.quantity ?? 0));
-          if (!(quantity >= 0 && quantity <= 1_000_000)) return fail("Quantity must be 0 or more.");
+          const symbol = normalizeSymbol(body.symbol);
+          const side = body.side === "sell" ? "sell" : body.side === "buy" ? "buy" : null;
+          const qty = body.qty != null && body.qty !== "" ? Number(body.qty) : undefined;
+          const dollars = body.dollars != null && body.dollars !== "" ? Number(body.dollars) : undefined;
+          if (!symbol) return fail("Pick a ticker first.");
+          if (!side) return fail("Choose buy or sell.");
+          if (qty != null && !(qty > 0 && qty <= 1e7)) return fail("Enter a share quantity above zero.");
+          if (dollars != null && !(dollars > 0 && dollars <= 1e9)) return fail("Enter a dollar amount above zero.");
+          if (qty == null && dollars == null) return fail("Enter shares or a dollar amount.");
           try {
-            return json({ item: await createItem(ws.id, { ...item, quantity }, clean(body.author, 40)) }, 201);
+            const fill = await placeOrder(ws.id, {
+              symbol, side, qty, dollars,
+              trader: clean(body.trader, 40),
+              note: clean(body.note, 400),
+            });
+            return json({ fill }, 201);
           } catch (err) {
-            if (isUniqueViolation(err)) return fail(`SKU "${item.sku}" is already in use.`, 409);
+            if (err instanceof TradeError) return fail(err.message, 409);
             throw err;
           }
         }
 
-        // PATCH /api/workspaces/:id/stock/:itemId — edit details
-        if (itemId && req.method === "PATCH") {
+        // POST /api/workspaces/:id/trading/precheck — streamed AI risk check before an order
+        if (parts[3] === "precheck" && req.method === "POST") {
           const body = await req.json().catch(() => ({}));
-          const item = readItem(body);
-          if (typeof item === "string") return fail(item);
-          try {
-            const updated = await updateItem(ws.id, itemId, item);
-            return updated ? json({ item: updated }) : fail("Unknown item.", 404);
-          } catch (err) {
-            if (isUniqueViolation(err)) return fail(`SKU "${item.sku}" is already in use.`, 409);
-            throw err;
+          const symbol = normalizeSymbol(body.symbol);
+          const side = body.side === "sell" ? "sell" : "buy";
+          if (!symbol) return fail("Pick a ticker first.");
+          if (throttled(`pre:${ws.id}`, 3000)) return fail("One check at a time, please.", 429);
+          const [view, quote] = await Promise.all([portfolioView(ws.id), getQuote(symbol)]);
+          if (!(await isKnownSymbol(symbol, quote))) return fail(`Couldn't find ${symbol}. Check the ticker.`, 404);
+          let qty = Number(body.qty) || 0;
+          if (!qty && Number(body.dollars) > 0) qty = Math.floor((Number(body.dollars) / quote.price) * 10_000) / 10_000;
+          if (!(qty > 0)) return fail("Enter an order size first.");
+          const order = { symbol, name: quote.name, side, qty, price: quote.price, note: clean(body.note, 400), trader: clean(body.trader, 40) };
+          return aiStream(
+            () => streamClaude(PRECHECK_SYSTEM, precheckPrompt(view!, order), req.signal, 1500),
+            () => offlinePrecheck(view!, order),
+            async (text, source) => ({ text, source }),
+          );
+        }
+
+        // POST /api/workspaces/:id/trading/briefing — streamed AI desk briefing, saved per day
+        if (parts[3] === "briefing" && req.method === "POST") {
+          if (throttled(`brief:${ws.id}`)) return fail("A briefing is already being written.", 429);
+          const view = await portfolioView(ws.id);
+          if (!view) return fail("No portfolio yet.", 404);
+          const day = dayParam(url);
+          return aiStream(
+            () => streamClaude(BRIEFING_SYSTEM, briefingPrompt(ws.name, view), req.signal, 3000),
+            () => offlineBriefing(view),
+            async (text, source) => {
+              const { body, meta } = parseMeta(text);
+              const fallbackPressure = Math.round(Math.min(95, Math.max(5, 45 - (view.day_pct ?? 0) * 12 + Math.max(0, ...view.positions.map((p) => p.weight - 15)) * 2)));
+              const m = meta ?? { pressure: fallbackPressure, condition: fallbackPressure > 75 ? "storm" : fallbackPressure > 58 ? "rain" : fallbackPressure > 42 ? "cloudy" : fallbackPressure > 25 ? "partly" : "sunny", headline: (body.match(/^##\s+(.+)$/m)?.[1] ?? "Desk briefing").slice(0, 140) };
+              const briefing = { ...m, body, source };
+              await saveBriefing(ws.id, day, briefing);
+              return { ...briefing, day, created_at: new Date().toISOString() };
+            },
+          );
+        }
+
+        // POST /api/workspaces/:id/trading/watchlist {symbol}; DELETE …/watchlist/:symbol
+        if (parts[3] === "watchlist") {
+          if (req.method === "POST") {
+            const body = await req.json().catch(() => ({}));
+            const symbol = normalizeSymbol(body.symbol);
+            if (!symbol) return fail("That doesn't look like a ticker symbol.");
+            const q = await getQuote(symbol);
+            if (!(await isKnownSymbol(symbol, q))) return fail(`Couldn't find ${symbol}. Check the ticker.`, 404);
+            await addToWatchlist(ws.id, symbol, clean(body.by, 40));
+            return json({ ok: true, quote: q }, 201);
+          }
+          if (req.method === "DELETE" && parts[4]) {
+            const symbol = normalizeSymbol(decodeURIComponent(parts[4]));
+            if (symbol) await removeFromWatchlist(ws.id, symbol);
+            return json({ ok: true });
           }
         }
 
-        // POST /api/workspaces/:id/stock/:itemId/adjust — receive (+) or issue (−)
-        if (itemId && parts[4] === "adjust" && req.method === "POST") {
+        // POST /api/workspaces/:id/trading/reset {starting_cash}
+        if (parts[3] === "reset" && req.method === "POST") {
           const body = await req.json().catch(() => ({}));
-          const delta = Math.round(Number(body.delta));
-          if (!Number.isFinite(delta) || delta === 0 || Math.abs(delta) > 1_000_000) return fail("Enter a quantity to add or remove.");
-          const updated = await adjustItem(ws.id, itemId, delta, clean(body.reason, 200), clean(body.author, 40));
-          return updated ? json({ item: updated }) : fail("Not enough stock for that change.", 409);
-        }
-
-        // DELETE /api/workspaces/:id/stock/:itemId
-        if (itemId && req.method === "DELETE") {
-          return (await deleteItem(ws.id, itemId)) ? json({ ok: true }) : fail("Unknown item.", 404);
+          const cash = Math.round(Number(body.starting_cash ?? 100_000));
+          if (!(cash >= 1000 && cash <= 100_000_000)) return fail("Starting cash must be between $1,000 and $100,000,000.");
+          await resetPortfolio(ws.id, cash);
+          return json(await portfolioView(ws.id));
         }
       }
 

@@ -1,5 +1,6 @@
 // Barometer front end: plain JS, no build step.
-import { renderStock } from "./stock.js";
+import { renderTrading } from "./trading.js";
+import { sparkline } from "./charts.js";
 const $ = (sel, el = document) => el.querySelector(sel);
 const app = $("#app");
 
@@ -71,7 +72,7 @@ function setSky(condition) {
 
 /* ---------------- Router ---------------- */
 
-/** Header shared by a team's pages: name, date and the Standup / Stock tabs. */
+/** Header shared by a team's pages: name, date and the Standup / Trading desk tabs. */
 function wsHeader(ws, active, note = "") {
   return `
     <div class="ws-head">
@@ -83,7 +84,7 @@ function wsHeader(ws, active, note = "") {
     </div>
     <nav class="tabs" aria-label="Team pages">
       <a href="/w/${ws.id}" data-link class="tab ${active === "standup" ? "on" : ""}" ${active === "standup" ? 'aria-current="page"' : ""}>Standup</a>
-      <a href="/w/${ws.id}/stock" data-link class="tab ${active === "stock" ? "on" : ""}" ${active === "stock" ? 'aria-current="page"' : ""}>Stock</a>
+      <a href="/w/${ws.id}/trading" data-link class="tab ${active === "trading" ? "on" : ""}" ${active === "trading" ? 'aria-current="page"' : ""}>Trading desk</a>
     </nav>`;
 }
 
@@ -99,8 +100,11 @@ function setupShare(ws) {
 function route() {
   stopPolling();
   $("#toast").className = ""; // don't carry a message onto the next page
-  const m = location.pathname.match(/^\/w\/([a-z0-9-]+)(\/stock)?\/?$/);
-  if (m && m[2]) return renderStock(m[1], { api, esc, toast, go, setSky, wsHeader, setupShare, stopPolling });
+  const m = location.pathname.match(/^\/w\/([a-z0-9-]+)(\/(?:trading|stock))?\/?$/);
+  if (m && m[2]) {
+    if (m[2] === "/stock") history.replaceState({}, "", `/w/${m[1]}/trading`); // old links
+    return renderTrading(m[1], { api, esc, toast, go, setSky, wsHeader, setupShare, stopPolling, md, visible });
+  }
   if (m) return renderWorkspace(m[1]);
   return renderLanding();
 }
@@ -139,7 +143,8 @@ function renderLanding() {
       <h1>Your team's<br/>morning weather report.</h1>
       <p class="lede">Everyone drops a 20-second check-in. Barometer reads them alongside your team's history and writes a
         60-second forecast: <strong>who's blocked on whom</strong>, <strong>who's been under pressure for days</strong>,
-        and <strong>what to unblock first</strong>.</p>
+        and <strong>what to unblock first</strong>. Then the team runs a shared paper-trading desk on real market prices,
+        with the same forecaster watching the book.</p>
       <div class="cta">
         <button class="btn primary big" id="demo-btn">Try the demo team <small>1 click, no sign-up</small></button>
         <form id="create" class="create">
@@ -154,7 +159,7 @@ function renderLanding() {
       <div class="step"><span>1</span><h3>Check in async</h3><p>Pick your weather (energy 1–5), say what you did, what's next, and what's in the way.</p></div>
       <div class="step"><span>2</span><h3>Forecast streams in</h3><p>AI connects the dots no one check-in shows: dependency chains, slipping blockers, quiet strain.</p></div>
       <div class="step"><span>3</span><h3>Climate builds up</h3><p>Every day is saved. Trends feed tomorrow's forecast and the 14-day climate strip.</p></div>
-      <div class="step"><span>4</span><h3>Stock stays in check</h3><p>A shared inventory for the team: receive, issue, low-stock alerts and a full movement log.</p></div>
+      <div class="step"><span>4</span><h3>Trade real stocks, together</h3><p>A shared paper portfolio on live market prices: AI pre-trade checks, a desk briefing, and performance vs the S&amp;P 500.</p></div>
     </section>
 
     <section class="recent" id="recent" hidden>
@@ -211,7 +216,7 @@ async function renderWorkspace(id) {
   setupShare(ws);
 
   app.innerHTML = `
-    ${wsHeader(ws, "standup", ws.is_demo ? `<div class="demo-note glass"><b>Your private demo team.</b> Five teammates checked in this morning and the forecast is writing itself. Add yourself, then hit <b>Regenerate</b>. The <b>Stock</b> tab has a live inventory too.</div>` : "")}
+    ${wsHeader(ws, "standup", ws.is_demo ? `<div class="demo-note glass"><b>Your private demo team.</b> Five teammates checked in this morning and the forecast is writing itself. Add yourself, then hit <b>Regenerate</b>. The <b>Trading desk</b> tab runs the team's paper portfolio on real market prices.</div>` : "")}
 
     <div class="grid">
       <section class="panel forecast-panel" id="forecast-panel"></section>
@@ -285,6 +290,14 @@ async function refresh(quiet = false) {
   } catch { /* keep the current view on transient errors */ }
 }
 
+/** Sparkline of this person's recent energy (stored history + today), tinted when it's falling. */
+function trendFor(c) {
+  const series = [...(state.trends?.[c.author] ?? []), c.energy];
+  if (series.length < 3) return "";
+  const falling = series.at(-1) < series[0] && series.at(-1) <= 2;
+  return `<span class="trend" title="Energy over the last ${series.length} check-ins: ${series.join(" → ")}">${sparkline(series, { w: 46, h: 16, cls: falling ? "down" : "" })}</span>`;
+}
+
 function paintCheckins() {
   const list = $("#checkins");
   if (!list) return;
@@ -297,6 +310,7 @@ function paintCheckins() {
     .map((c) => `
       <article class="card ${c.blockers ? "blocked" : ""}">
         <div class="card-top"><span class="w" title="${ENERGY_LABEL[c.energy]}">${ICONS[c.energy]}</span><b>${esc(c.author)}</b>
+          ${trendFor(c)}
           <span class="muted">${new Date(c.created_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</span></div>
         ${c.yesterday ? `<p><span class="k">Yesterday</span> ${esc(c.yesterday)}</p>` : ""}
         ${c.today ? `<p><span class="k">Today</span> ${esc(c.today)}</p>` : ""}

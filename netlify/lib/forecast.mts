@@ -102,8 +102,13 @@ export function heuristicMeta(today: Checkin[], body: string): ForecastMeta {
   return { pressure, condition: conditionFor(pressure), headline: headlineFrom(body) };
 }
 
+/** Streams the standup forecast. */
+export function streamForecast(prompt: string, signal?: AbortSignal) {
+  return streamClaude(SYSTEM, prompt, signal);
+}
+
 /** Streams text deltas from the AI Gateway, trying fallback models if the primary is unavailable. */
-export async function* streamForecast(prompt: string, signal?: AbortSignal): AsyncGenerator<string> {
+export async function* streamClaude(system: string, prompt: string, signal?: AbortSignal, maxTokens = 4000): AsyncGenerator<string> {
   const client = new Anthropic({ maxRetries: 1, timeout: 60_000 });
   const models = [PRIMARY_MODEL, ...FALLBACK_MODELS.filter((m) => m !== PRIMARY_MODEL)];
   let lastErr: unknown;
@@ -113,9 +118,9 @@ export async function* streamForecast(prompt: string, signal?: AbortSignal): Asy
       const stream = client.messages.stream(
         {
           model,
-          max_tokens: 4000,
+          max_tokens: maxTokens,
           ...(model.startsWith("claude-opus-5") ? { output_config: { effort: "low" as const } } : {}),
-          system: SYSTEM,
+          system,
           messages: [{ role: "user", content: prompt }],
         },
         { signal },
