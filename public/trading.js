@@ -1,5 +1,6 @@
 // Trading desk: a team's shared paper-trading book on real (delayed) market prices.
 import { lineChart, sparkline } from "./charts.js";
+import { advancedChart, headlines, heatmap, tickerTape, tvSymbol } from "./tv.js";
 
 const $ = (sel, el = document) => el.querySelector(sel);
 const $$ = (sel, el = document) => [...el.querySelectorAll(sel)];
@@ -90,6 +91,7 @@ export async function renderTrading(id, context) {
         <span class="pill muted-pill">Paper trading · real prices · not investment advice</span>
       </div>`)}
     <div id="data-banner"></div>
+    <div class="tv-tape" id="tv-tape" aria-label="Live ticker tape from TradingView"></div>
 
     <section class="tiles desk-tiles">
       <div class="tile glass"><span class="tile-k">Book value</span><b id="t-value">—</b><span class="tile-sub" id="t-total"></span></div>
@@ -109,9 +111,25 @@ export async function renderTrading(id, context) {
               ${["1mo", "3mo", "6mo", "1y"].map((r) => `<button data-r="${r}" class="${r === eqRange ? "on" : ""}">${r.replace("mo", "M").replace("y", "Y")}</button>`).join("")}
             </div>
           </div>
-          <div class="legend"><span><i class="sw desk"></i>Desk</span><span><i class="sw bench"></i>S&amp;P 500 (SPY), same start</span></div>
+          <div class="legend"><span><i class="sw"></i>Desk</span><span><i class="sw bench"></i>S&amp;P 500 (SPY), same start</span></div>
           <div id="eq-chart" class="eq-chart"><div class="chart-empty"><span class="spin"></span></div></div>
         </section>
+
+        <section class="panel tv-panel">
+          <div class="panel-head"><h2>Live chart · <span id="tv-sym">—</span></h2><span class="muted">TradingView · real-time where the exchange allows</span></div>
+          <div class="tv-box tv-chart" id="tv-chart"></div>
+        </section>
+
+        <div class="tv-pair">
+          <section class="panel tv-panel">
+            <div class="panel-head"><h2>Market map</h2><span class="muted">S&amp;P 500 today, by sector</span></div>
+            <div class="tv-box tv-map" id="tv-map"></div>
+          </section>
+          <section class="panel tv-panel">
+            <div class="panel-head"><h2>Headlines</h2><span class="muted" id="tv-news-sym"></span></div>
+            <div class="tv-box tv-news" id="tv-news"></div>
+          </section>
+        </div>
 
         <section class="panel">
           <div class="panel-head"><h2>Positions</h2><span class="muted" id="pos-count"></span></div>
@@ -178,6 +196,7 @@ export async function renderTrading(id, context) {
 
   paint();
   loadEquity();
+  mountMarketWidgets();
   const first = pf.positions[0]?.symbol || pf.watchlist[0]?.symbol || "SPY";
   selectSymbol(first, { quiet: true });
 
@@ -255,7 +274,7 @@ async function loadEquity() {
     const eq = await ctx.api(`workspaces/${ws.id}/trading/equity?range=${eqRange}`);
     const pts = eq.points.map((p) => ({ x: Date.parse(p.d + "T16:00:00"), y: p.v }));
     const bench = eq.points.map((p) => ({ x: Date.parse(p.d + "T16:00:00"), y: p.b }));
-    lineChart(el, [{ name: "Desk", points: pts, cls: "desk" }, { name: "S&P 500", points: bench, cls: "bench" }], {
+    lineChart(el, [{ name: "Desk", points: pts, cls: "main" }, { name: "S&P 500", points: bench, cls: "bench" }], {
       height: 230,
       baseline: pf.starting_cash,
       label: "Desk value compared with the S&P 500",
@@ -406,6 +425,31 @@ function setupTicket() {
   $("#precheck").onclick = runPrecheck;
 }
 
+/* ---------------- TradingView: live market view ---------------- */
+
+const tvFallback = (what) => (el) => {
+  el.innerHTML = `<div class="chart-empty">${what} couldn't load from TradingView (a browser extension or network may block it). Prices in the ticket come from our own feed.</div>`;
+};
+let tvShown = "";
+
+function mountMarketWidgets() {
+  tvShown = "";
+  const exch = Object.fromEntries([...pf.positions, ...pf.watchlist].map((p) => [p.symbol, p.exchange || ""]));
+  const syms = [...new Set([...pf.positions.map((p) => p.symbol), ...pf.watchlist.map((w) => w.symbol)])].slice(0, 14);
+  tickerTape($("#tv-tape"), syms.map((s) => ({ symbol: s, tv: tvSymbol(s, exch[s]) })), { fallback: (el) => (el.hidden = true) });
+  heatmap($("#tv-map"), { fallback: tvFallback("The market map") });
+}
+
+function showLiveChart(q) {
+  const tv = tvSymbol(q.symbol, q.exchange);
+  if (tvShown === tv) return;
+  tvShown = tv;
+  $("#tv-sym").textContent = q.symbol;
+  $("#tv-news-sym").textContent = `${q.symbol} · TradingView news`;
+  advancedChart($("#tv-chart"), tv, { fallback: tvFallback("The live chart") });
+  headlines($("#tv-news"), tv, { fallback: tvFallback("Headlines") });
+}
+
 async function selectSymbol(symbol, { quiet = false, keepRange = false } = {}) {
   if (!keepRange && ticket.symbol !== symbol) ticket.range = "1d";
   const changed = ticket.symbol !== symbol;
@@ -420,6 +464,7 @@ async function selectSymbol(symbol, { quiet = false, keepRange = false } = {}) {
     ticket.quote = data.quote;
     ticket.history = data.history;
     paintQuote();
+    showLiveChart(data.quote);
     $("#order").hidden = false;
     updateEstimate();
   } catch (err) {

@@ -1,12 +1,11 @@
 // The forecaster: turns today's check-ins + the team's stored climate into a streamed weather report.
 // Runs through Netlify AI Gateway: Netlify injects ANTHROPIC_API_KEY / ANTHROPIC_BASE_URL into functions,
 // so the zero-config client below talks to the gateway with no keys of our own in code.
-import Anthropic from "@anthropic-ai/sdk";
+import { streamClaude } from "./ai.mts";
 import type { Checkin } from "./db.mts";
 import { conditionFor } from "./demo.mts";
 
-const PRIMARY_MODEL = process.env.FORECAST_MODEL || "claude-opus-5-5";
-const FALLBACK_MODELS = ["claude-sonnet-5-5", "claude-haiku-4-5"];
+export { streamClaude };
 
 export type ForecastMeta = { pressure: number; condition: string; headline: string };
 
@@ -105,48 +104,6 @@ export function heuristicMeta(today: Checkin[], body: string): ForecastMeta {
 /** Streams the standup forecast. */
 export function streamForecast(prompt: string, signal?: AbortSignal) {
   return streamClaude(SYSTEM, prompt, signal);
-}
-
-/** Streams text deltas from the AI Gateway, trying fallback models if the primary is unavailable. */
-export async function* streamClaude(system: string, prompt: string, signal?: AbortSignal, maxTokens = 4000): AsyncGenerator<string> {
-  const client = new Anthropic({ maxRetries: 1, timeout: 60_000 });
-  const models = [PRIMARY_MODEL, ...FALLBACK_MODELS.filter((m) => m !== PRIMARY_MODEL)];
-  let lastErr: unknown;
-  for (const model of models) {
-    let emitted = false;
-    try {
-      const stream = client.messages.stream(
-        {
-          model,
-          max_tokens: maxTokens,
-          ...(model.startsWith("claude-opus-5") ? { output_config: { effort: "low" as const } } : {}),
-          system,
-          messages: [{ role: "user", content: prompt }],
-        },
-        { signal },
-      );
-      for await (const event of stream) {
-        if (event.type === "content_block_delta" && event.delta.type === "text_delta") {
-          emitted = true;
-          yield event.delta.text;
-        }
-      }
-      const final = await stream.finalMessage();
-      if (final.stop_reason === "refusal") throw new Error("refusal");
-      return;
-    } catch (err) {
-      lastErr = err;
-      // Once text reached the user, don't splice a second model's output onto it.
-      if (emitted) throw err;
-      const retryable =
-        err instanceof Anthropic.NotFoundError ||
-        err instanceof Anthropic.BadRequestError ||
-        err instanceof Anthropic.PermissionDeniedError ||
-        (err instanceof Error && err.message === "refusal");
-      if (!retryable) throw err;
-    }
-  }
-  throw lastErr;
 }
 
 /** Offline forecaster, used when the gateway is rate-limited or down: still useful, clearly labelled. */

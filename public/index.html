@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Barometer — your team's morning weather report</title>
-  <meta name="description" content="Async standup check-ins in, a 60-second team weather report out: who's blocked on whom, who's under pressure, and what to do first. Plus a shared paper-trading desk on real market prices." />
+  <title>Barometer — the online office that forecasts your team's week</title>
+  <meta name="description" content="An online office for async teams: check-ins with a 60-second AI weather report, jobs that split themselves into tasks, AI teammates you choose, linked-work summaries, weekly reports, and a paper-trading desk with TradingView live charts." />
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⛅</text></svg>" />
   <link rel="stylesheet" href="/style.css" />
 </head>
@@ -12,10 +12,10 @@
   <div class="sky" aria-hidden="true"></div>
   <header class="topbar">
     <a class="brand" href="/"><span class="brand-icon">⛅</span> Barometer</a>
-    <nav id="topnav"></nav>
+    <nav id="topnav"><span id="nav-extra"></span><span id="account"></span></nav>
   </header>
   <main id="app" aria-live="polite"></main>
-  <footer class="foot">Built on Netlify Database + Netlify AI Gateway</footer>
+  <footer class="foot">Built on Netlify Database + Netlify AI Gateway · Market widgets by TradingView · Paper trading, not investment advice</footer>
   <div id="toast" role="status"></div>
   <script type="module" src="/app.js"></script>
 </body>

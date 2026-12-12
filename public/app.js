@@ -1,70 +1,17 @@
-// Barometer front end: plain JS, no build step.
+// Barometer front end: plain JS modules, no build step.
 import { renderTrading } from "./trading.js";
+import { renderOffice } from "./office.js";
+import { renderJobs } from "./jobs.js";
+import { renderReports } from "./reports.js";
+import { renderAgents } from "./agents.js";
+import { loadSession, paintAccount } from "./auth.js";
 import { sparkline } from "./charts.js";
-const $ = (sel, el = document) => el.querySelector(sel);
+import {
+  $, api, COND_ICON, COND_LABEL, ENERGY_LABEL, esc, ICONS, localDay, md, me, prettyDay, session, setMe, startPresence,
+  stopPresence, stream, toast, visible,
+} from "./lib.js";
 const app = $("#app");
-
-const ICONS = { 1: "⛈️", 2: "🌧️", 3: "☁️", 4: "⛅", 5: "☀️" };
-const ENERGY_LABEL = { 1: "Stormy", 2: "Drizzly", 3: "Overcast", 4: "Bright", 5: "Sunny" };
-const COND_ICON = { sunny: "☀️", partly: "⛅", cloudy: "☁️", rain: "🌧️", storm: "⛈️" };
-const COND_LABEL = { sunny: "Clear skies", partly: "Partly cloudy", cloudy: "Overcast", rain: "Showers", storm: "Storm watch" };
-
-const localDay = () => {
-  const d = new Date();
-  return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
-};
-const prettyDay = (day, opts = { weekday: "long", month: "long", day: "numeric" }) =>
-  new Date(day + "T12:00:00").toLocaleDateString(undefined, opts);
-
-const esc = (s) =>
-  String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
-
-function toast(msg, kind = "") {
-  const t = $("#toast");
-  t.textContent = msg;
-  t.className = "show " + kind;
-  clearTimeout(toast._t);
-  toast._t = setTimeout(() => (t.className = ""), 3200);
-}
-
-async function api(path, opts = {}) {
-  const sep = path.includes("?") ? "&" : "?";
-  const res = await fetch(`/api/${path}${sep}day=${localDay()}`, {
-    ...opts,
-    headers: { "content-type": "application/json", ...(opts.headers || {}) },
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
-  return data;
-}
-
-// Tiny, safe Markdown renderer for the forecast (escape first, then format).
-function md(src) {
-  const inline = (s) => esc(s).replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>").replace(/→/g, '<span class="arrow">→</span>');
-  const out = [];
-  let list = null;
-  const close = () => list && (out.push(`</${list}>`), (list = null));
-  for (const raw of src.split("\n")) {
-    const line = raw.trimEnd();
-    let m;
-    if ((m = line.match(/^##\s+(.*)/)) && !line.startsWith("###")) { close(); out.push(`<h2>${inline(m[1])}</h2>`); }
-    else if ((m = line.match(/^###\s+(.*)/))) { close(); out.push(`<h3>${inline(m[1])}</h3>`); }
-    else if ((m = line.match(/^\s*[-*]\s+(.*)/))) { if (list !== "ul") { close(); out.push("<ul>"); list = "ul"; } out.push(`<li>${inline(m[1])}</li>`); }
-    else if ((m = line.match(/^\s*\d+[.)]\s+(.*)/))) { if (list !== "ol") { close(); out.push("<ol>"); list = "ol"; } out.push(`<li>${inline(m[1])}</li>`); }
-    else if (line.trim() === "") close();
-    else { close(); out.push(`<p>${inline(line)}</p>`); }
-  }
-  close();
-  return out.join("");
-}
-
-// Strip the machine-readable meta line (and any partial marker at the end of a stream).
-const visible = (text) => {
-  let t = text.split("@@META")[0].replace(/@@?M?E?T?A?$/, "");
-  const lastLine = t.slice(t.lastIndexOf("\n") + 1);
-  if ((lastLine.match(/\*\*/g) || []).length % 2) t = t.replace(/\*\*([^*]*)\*?$/, "$1");
-  return t;
-};
+void stream;
 
 function setSky(condition) {
   document.body.dataset.condition = condition || "partly";
@@ -72,7 +19,16 @@ function setSky(condition) {
 
 /* ---------------- Router ---------------- */
 
-/** Header shared by a team's pages: name, date and the Standup / Trading desk tabs. */
+const TABS = [
+  ["office", "", "Office"],
+  ["standup", "/standup", "Standup"],
+  ["jobs", "/jobs", "Jobs"],
+  ["reports", "/reports", "Reports"],
+  ["trading", "/trading", "Trading"],
+  ["ai", "/ai", "AI team"],
+];
+
+/** Header shared by a team's pages: name, date and the office tabs. */
 function wsHeader(ws, active, note = "") {
   return `
     <div class="ws-head">
@@ -82,14 +38,13 @@ function wsHeader(ws, active, note = "") {
       </div>
       ${note}
     </div>
-    <nav class="tabs" aria-label="Team pages">
-      <a href="/w/${ws.id}" data-link class="tab ${active === "standup" ? "on" : ""}" ${active === "standup" ? 'aria-current="page"' : ""}>Standup</a>
-      <a href="/w/${ws.id}/trading" data-link class="tab ${active === "trading" ? "on" : ""}" ${active === "trading" ? 'aria-current="page"' : ""}>Trading desk</a>
+    <nav class="tabs" aria-label="Office pages">
+      ${TABS.map(([key, path, label]) => `<a href="/w/${ws.id}${path}" data-link class="tab ${active === key ? "on" : ""}" ${active === key ? 'aria-current="page"' : ""}>${label}</a>`).join("")}
     </nav>`;
 }
 
 function setupShare(ws) {
-  $("#topnav").innerHTML = `<button class="btn ghost" id="share">Share team link</button>`;
+  $("#nav-extra").innerHTML = `<button class="btn ghost" id="share">Share<span class="hide-sm"> office link</span></button>`;
   $("#share").onclick = async () => {
     const link = `${location.origin}/w/${ws.id}`;
     try { await navigator.clipboard.writeText(link); toast("Link copied. Send it to your team."); }
@@ -99,14 +54,24 @@ function setupShare(ws) {
 
 function route() {
   stopPolling();
+  stopPresence();
   $("#toast").className = ""; // don't carry a message onto the next page
-  const m = location.pathname.match(/^\/w\/([a-z0-9-]+)(\/(?:trading|stock))?\/?$/);
-  if (m && m[2]) {
-    if (m[2] === "/stock") history.replaceState({}, "", `/w/${m[1]}/trading`); // old links
-    return renderTrading(m[1], { api, esc, toast, go, setSky, wsHeader, setupShare, stopPolling, md, visible });
+  document.querySelectorAll("dialog.dlg").forEach((d) => d.close());
+  const m = location.pathname.match(/^\/w\/([a-z0-9-]+)(?:\/(standup|jobs|reports|trading|ai|stock))?\/?$/);
+  if (!m) return renderLanding();
+  let [, id, page = "office"] = m;
+  if (page === "stock") {
+    page = "trading";
+    history.replaceState({}, "", `/w/${id}/trading`); // old links
   }
-  if (m) return renderWorkspace(m[1]);
-  return renderLanding();
+  startPresence(id, page);
+  const ctx = { api, esc, toast, go, setSky, wsHeader, setupShare, stopPolling, md, visible };
+  if (page === "standup") return renderWorkspace(id);
+  if (page === "trading") return renderTrading(id, ctx);
+  if (page === "jobs") return renderJobs(id, ctx);
+  if (page === "reports") return renderReports(id, ctx);
+  if (page === "ai") return renderAgents(id, ctx);
+  return renderOffice(id, ctx);
 }
 window.addEventListener("popstate", route);
 function go(path) {
@@ -122,44 +87,52 @@ document.addEventListener("click", (e) => {
 
 async function startDemo(btn) {
   btn.disabled = true;
-  btn.innerHTML = `<span class="spin"></span> Setting up your demo team…`;
+  btn.innerHTML = `<span class="spin"></span> Opening your demo office…`;
   try {
     const { id } = await api("demo", { method: "POST" });
     sessionStorage.setItem("barometer:autoforecast", id);
     go(`/w/${id}`);
+    loadSession(); // a signed-in visitor now owns this demo office
   } catch (err) {
     btn.disabled = false;
-    btn.textContent = "Try the demo team";
+    btn.textContent = "Walk into the demo office";
     toast(err.message, "error");
   }
 }
 
 function renderLanding() {
   setSky("partly");
-  $("#topnav").innerHTML = "";
+  document.title = "Barometer — the online office that forecasts your team's week";
+  $("#nav-extra").innerHTML = "";
   app.innerHTML = `
     <section class="hero">
-      <p class="eyebrow">A morning standup tool</p>
-      <h1>Your team's<br/>morning weather report.</h1>
-      <p class="lede">Everyone drops a 20-second check-in. Barometer reads them alongside your team's history and writes a
-        60-second forecast: <strong>who's blocked on whom</strong>, <strong>who's been under pressure for days</strong>,
-        and <strong>what to unblock first</strong>. Then the team runs a shared paper-trading desk on real market prices,
-        with the same forecaster watching the book.</p>
+      <p class="eyebrow">The online office for async teams</p>
+      <h1>Your team's office,<br/>with a weather report.</h1>
+      <p class="lede">Check-ins, chat, jobs and weekly reports in one place, plus AI teammates you choose. Every morning a 60-second
+        forecast shows <strong>who's blocked on whom</strong>. AI <strong>splits jobs into tasks</strong>, <strong>summarises the work you link</strong>
+        and <strong>writes the weekly report</strong>.</p>
       <div class="cta">
-        <button class="btn primary big" id="demo-btn">Try the demo team <small>1 click, no sign-up</small></button>
+        <button class="btn primary big" id="demo-btn">Walk into the demo office <small>1 click, no sign-up</small></button>
         <form id="create" class="create">
-          <input name="name" maxlength="60" placeholder="or name your own team…" aria-label="Team name" required />
+          <input name="name" maxlength="60" placeholder="or name your own office…" aria-label="Office name" required />
           <button class="btn">Create</button>
         </form>
       </div>
       <div class="pulse" id="pulse"><span class="dot"></span> Loading the live pulse…</div>
     </section>
 
-    <section class="how">
+    <section class="mine" id="mine" hidden>
+      <h2>Your offices</h2>
+      <div class="mine-grid" id="mine-grid"></div>
+    </section>
+
+    <section class="how six">
       <div class="step"><span>1</span><h3>Check in async</h3><p>Pick your weather (energy 1–5), say what you did, what's next, and what's in the way.</p></div>
-      <div class="step"><span>2</span><h3>Forecast streams in</h3><p>AI connects the dots no one check-in shows: dependency chains, slipping blockers, quiet strain.</p></div>
-      <div class="step"><span>3</span><h3>Climate builds up</h3><p>Every day is saved. Trends feed tomorrow's forecast and the 14-day climate strip.</p></div>
-      <div class="step"><span>4</span><h3>Trade real stocks, together</h3><p>A shared paper portfolio on live market prices: AI pre-trade checks, a desk briefing, and performance vs the S&amp;P 500.</p></div>
+      <div class="step"><span>2</span><h3>Forecast streams in</h3><p>AI connects what no single check-in shows: dependency chains, slipping blockers, quiet strain.</p></div>
+      <div class="step"><span>3</span><h3>Jobs split themselves</h3><p>Describe a job; AI breaks it into owned, estimated tasks, steering work away from people running low on energy.</p></div>
+      <div class="step"><span>4</span><h3>Bring your own AI</h3><p>Add AI teammates on Claude, GPT or Gemini through Netlify AI Gateway, or connect your own endpoint.</p></div>
+      <div class="step"><span>5</span><h3>Link your work</h3><p>Paste a GitHub PR, repo or doc. AI reads it, and your weekly summary and the team report write themselves.</p></div>
+      <div class="step"><span>6</span><h3>Trade real stocks, together</h3><p>A shared paper portfolio with TradingView live charts, AI pre-trade checks and a desk briefing.</p></div>
     </section>
 
     <section class="recent" id="recent" hidden>
@@ -173,10 +146,11 @@ function renderLanding() {
     const name = new FormData(e.target).get("name");
     try {
       const { id } = await api("workspaces", { method: "POST", body: JSON.stringify({ name }) });
-      toast("Team created — share the link with your teammates.");
+      toast("Office created. Share the link with your team.");
       go(`/w/${id}`);
     } catch (err) { toast(err.message, "error"); }
   };
+  paintMine();
 
   api("pulse").then((p) => {
     $("#pulse").innerHTML = `<span class="dot live"></span> Live: <strong>${p.checkins}</strong> check-ins from
@@ -191,6 +165,18 @@ function renderLanding() {
     }
   }).catch(() => ($("#pulse").innerHTML = `<span class="dot"></span> Live pulse unavailable right now.`));
 }
+
+/** Signed-in visitors see the offices they belong to. */
+function paintMine() {
+  const box = $("#mine");
+  if (!box) return;
+  box.hidden = !session.offices.length;
+  $("#mine-grid").innerHTML = session.offices
+    .map((o) => `<a class="mini office-link" href="/w/${esc(o.id)}" data-link><span class="mini-icon">🏢</span>
+      <div><b>${esc(o.name)}</b><p>${o.role === "owner" ? "Owner" : "Member"}${o.is_demo ? " · demo" : ""}</p></div><span class="mini-p">→</span></a>`)
+    .join("");
+}
+window.addEventListener("session", () => { paintMine(); });
 
 /* ---------------- Workspace ---------------- */
 
@@ -216,7 +202,7 @@ async function renderWorkspace(id) {
   setupShare(ws);
 
   app.innerHTML = `
-    ${wsHeader(ws, "standup", ws.is_demo ? `<div class="demo-note glass"><b>Your private demo team.</b> Five teammates checked in this morning and the forecast is writing itself. Add yourself, then hit <b>Regenerate</b>. The <b>Trading desk</b> tab runs the team's paper portfolio on real market prices.</div>` : "")}
+    ${wsHeader(ws, "standup", ws.is_demo ? `<div class="demo-note glass"><b>Standup room.</b> Five teammates checked in this morning. Add yourself, then hit <b>Regenerate</b> and watch the forecast change.</div>` : "")}
 
     <div class="grid">
       <section class="panel forecast-panel" id="forecast-panel"></section>
@@ -248,7 +234,7 @@ async function renderWorkspace(id) {
     </section>`;
 
   const form = $("#checkin");
-  form.author.value = localStorage.getItem("barometer:name") || "";
+  form.author.value = me();
   form.onsubmit = async (e) => {
     e.preventDefault();
     const fd = Object.fromEntries(new FormData(form));
@@ -256,7 +242,7 @@ async function renderWorkspace(id) {
     btn.disabled = true;
     try {
       await api(`workspaces/${ws.id}/checkins`, { method: "POST", body: JSON.stringify(fd) });
-      localStorage.setItem("barometer:name", fd.author);
+      setMe(fd.author);
       form.yesterday.value = form.today.value = form.blockers.value = "";
       toast("Checked in ✓ — regenerate the forecast to include it.");
       await refresh();
@@ -483,13 +469,14 @@ async function generate() {
   }
 }
 
-route();
+paintAccount();
+loadSession().finally(route);
 
 /* ---------------- Interactive glass ---------------- */
 
 // Light follows the pointer across glass surfaces.
 document.addEventListener("pointermove", (e) => {
-  const el = e.target.closest?.(".panel, .glass, .step, .mini, .tile");
+  const el = e.target.closest?.(".panel, .glass, .step, .mini, .tile, .desk");
   if (!el) return;
   const r = el.getBoundingClientRect();
   el.style.setProperty("--mx", `${e.clientX - r.left}px`);

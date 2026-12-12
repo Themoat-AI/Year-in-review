@@ -28,96 +28,34 @@ import {
   TradeError,
 } from "../lib/trading.mts";
 import { BRIEFING_SYSTEM, briefingPrompt, offlineBriefing, offlinePrecheck, PRECHECK_SYSTEM, precheckPrompt } from "../lib/desk-ai.mts";
+import { aiStream, clean, dayParam, fail, json, newId, slugify, throttled, UserError } from "../lib/http.mts";
+import { ensureAuthSchema, joinWorkspace, userFromRequest } from "../lib/auth.mts";
+import { ensureOfficeSchema, upsertMember } from "../lib/office.mts";
+import { seedDemoOffice } from "../lib/demo-office.mts";
+import { handleAuth, handleOffice } from "../lib/routes-office.mts";
 
-const json = (data: unknown, status = 200) =>
-  new Response(JSON.stringify(data), {
-    status,
-    headers: { "content-type": "application/json", "cache-control": "no-store" },
-  });
-
-const fail = (message: string, status = 400) => json({ error: message }, status);
-
-function dayParam(url: URL) {
-  const d = url.searchParams.get("day") ?? "";
-  if (/^\d{4}-\d{2}-\d{2}$/.test(d) && !Number.isNaN(Date.parse(d))) return d;
-  return new Date().toISOString().slice(0, 10);
+/** Creating tables is idempotent; if two cold starts race on it, the loser retries once. */
+async function ensureAll() {
+  try {
+    await ensureSchema();
+    await Promise.all([ensureMarketSchema(), ensureTradingSchema(), ensureAuthSchema(), ensureOfficeSchema()]);
+  } catch {
+    await ensureSchema();
+    await Promise.all([ensureMarketSchema(), ensureTradingSchema(), ensureAuthSchema(), ensureOfficeSchema()]);
+  }
 }
 
-function newId(prefix: string) {
-  const alphabet = "abcdefghijkmnpqrstuvwxyz23456789";
-  const bytes = crypto.getRandomValues(new Uint8Array(8));
-  return prefix + "-" + Array.from(bytes, (b) => alphabet[b % alphabet.length]).join("");
-}
 
-function slugify(name: string) {
-  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 24) || "team";
-}
-
-const clean = (v: unknown, max: number) => String(v ?? "").trim().slice(0, max);
-
-// One AI call per team per kind every few seconds: protects the gateway from double-clicks and loops.
-const lastAI = new Map<string, number>();
-function throttled(key: string, ms = 6000) {
-  const now = Date.now();
-  if (now - (lastAI.get(key) ?? 0) < ms) return true;
-  lastAI.set(key, now);
-  return false;
-}
-
-const encoder = new TextEncoder();
-const ndjsonHeaders = { "content-type": "application/x-ndjson; charset=utf-8", "cache-control": "no-store", "x-accel-buffering": "no" };
-
-/**
- * Streams AI text as NDJSON ({type:"delta"|"notice"|"done"|"error"}). If the gateway fails before
- * anything useful arrived, streams the offline text instead, then calls onDone with the final text.
- */
-function aiStream(
-  gen: () => AsyncGenerator<string>,
-  offline: () => string,
-  onDone: (text: string, source: string) => Promise<unknown>,
-) {
-  return new Response(
-    new ReadableStream({
-      async start(controller) {
-        const send = (obj: unknown) => controller.enqueue(encoder.encode(JSON.stringify(obj) + "\n"));
-        let full = "";
-        let source = "ai";
-        try {
-          for await (const text of gen()) {
-            full += text;
-            send({ type: "delta", text });
-          }
-        } catch (err) {
-          console.error("AI Gateway call failed:", err);
-          if (full.trim().length < 40) {
-            source = "offline";
-            full = offline();
-            send({ type: "notice", text: "The AI analyst is busy, so this is the built-in backup. Try again in a minute." });
-            for (const chunk of full.match(/[\s\S]{1,24}/g) ?? []) {
-              send({ type: "delta", text: chunk });
-              await new Promise((r) => setTimeout(r, 10));
-            }
-          } else source = "ai-partial";
-        }
-        try {
-          send({ type: "done", result: await onDone(full, source) });
-        } catch (err) {
-          console.error(err);
-          send({ type: "error", error: "The result was written but couldn't be saved." });
-        }
-        controller.close();
-      },
-    }),
-    { headers: ndjsonHeaders },
-  );
-}
-
-export default async (req: Request, context: Context) => {
+export default async (req: Request, _context: Context) => {
   const url = new URL(req.url);
   const parts = url.pathname.replace(/^\/api\/?/, "").split("/").filter(Boolean);
   try {
-    await ensureSchema();
-    await Promise.all([ensureMarketSchema(), ensureTradingSchema()]);
+    await ensureAll();
+
+    // /api/auth/* — optional accounts (never required)
+    const auth = await handleAuth(req, parts);
+    if (auth) return auth;
+    const user = await userFromRequest(req).catch(() => null);
 
     // GET /api/pulse — live stats across every team on Barometer
     if (parts[0] === "pulse" && req.method === "GET") {
@@ -128,6 +66,8 @@ export default async (req: Request, context: Context) => {
     if (parts[0] === "demo" && req.method === "POST") {
       const id = newId("demo");
       await seedDemo(id, dayParam(url));
+      await seedDemoOffice(id, dayParam(url));
+      if (user) await joinWorkspace(id, user.id, "owner");
       return json({ id });
     }
 
@@ -153,6 +93,10 @@ export default async (req: Request, context: Context) => {
       if (!name) return fail("Give your team a name.");
       const id = newId(slugify(name));
       await createWorkspace(id, name);
+      if (user) {
+        await joinWorkspace(id, user.id, "owner");
+        await upsertMember(id, user.name, "", user.id);
+      }
       return json({ id });
     }
 
@@ -195,8 +139,13 @@ export default async (req: Request, context: Context) => {
           today: clean(body.today, 600),
           blockers: clean(body.blockers, 600),
         });
+        await upsertMember(ws.id, author);
         return json({ checkin }, 201);
       }
+
+      // Office, chat, jobs, tasks, reports, linked work, AI teammates
+      const office = await handleOffice(req, url, parts, ws, user);
+      if (office) return office;
 
       // ---------- Trading desk ----------
       if (parts[2] === "trading") {
@@ -366,6 +315,7 @@ export default async (req: Request, context: Context) => {
 
     return fail("Not found", 404);
   } catch (err) {
+    if (err instanceof UserError) return fail(err.message, err.status);
     console.error(err);
     return fail("Something went wrong on our side. Please retry.", 500);
   }

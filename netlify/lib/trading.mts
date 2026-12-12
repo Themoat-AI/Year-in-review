@@ -209,6 +209,7 @@ export async function resetPortfolio(workspaceId: string, startingCash: number) 
 
 export type PositionView = PositionRow & {
   name: string;
+  exchange: string;
   price: number;
   prev_close: number | null;
   market_value: number;
@@ -250,6 +251,7 @@ export async function portfolioView(workspaceId: string) {
     return {
       ...p,
       name: q.name,
+      exchange: q.exchange,
       price: q.price,
       prev_close: q.prev_close,
       market_value: round(mv, 2),
